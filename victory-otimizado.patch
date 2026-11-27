@@ -1,0 +1,150 @@
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -4909,8 +4909,30 @@
+     }
+     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+     let texture = crate::resource::texture_at(address, resource)?;
+-    crate::resource::want_level(texture, crate::resource::first_mip(desc));
+-    Some(View::Shader(texture as usize, desc[..10].try_into().ok()))
++    // Portado de Belobug/VIctory-Belobug-AMD: um view pode pedir um level
++    // minimo (ResourceMinLODClamp) enquanto comeca no mip 0: o titulo ainda
++    // esta trazendo os mips grandes e a memoria deles nao tem nada. Mostrar
++    // um mip menor evita textura vazia/zeros. VICTORY_LOD_CLAMP=0 desliga.
++    let words: &[u32; 10] = desc[..10].try_into().ok()?;
++    let clamp = {
++        let d = srv_desc(words);
++        // SAFETY: o membro que a dimensao nomeia.
++        let c = unsafe {
++            match d.ViewDimension {
++                D3D12_SRV_DIMENSION_TEXTURE2D => d.Anonymous.Texture2D.ResourceMinLODClamp,
++                D3D12_SRV_DIMENSION_TEXTURE2DARRAY => d.Anonymous.Texture2DArray.ResourceMinLODClamp,
++                D3D12_SRV_DIMENSION_TEXTURECUBE => d.Anonymous.TextureCube.ResourceMinLODClamp,
++                D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => d.Anonymous.TextureCubeArray.ResourceMinLODClamp,
++                _ => 0.0,
++            }
++        };
++        if c.is_finite() && c >= 1.0 { c.floor().min(32.0) as u32 } else { 0 }
++    };
++    static LOD_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    let on = *LOD_ON.get_or_init(|| std::env::var_os("VICTORY_LOD_CLAMP").is_none_or(|v| v != "0"));
++    let first = crate::resource::first_mip(desc).max(if on { clamp } else { 0 });
++    crate::resource::want_level(texture, first);
++    Some(View::Shader(texture as usize, Some(*words)))
+ }
+ 
+ /// A null view of the kind `view` is, for a slot whose view the host
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -202,6 +202,14 @@
+     const NORMAL_MS: u64 = 5_000;
+     const MODERATE_MS: u64 = 2_500;
+     const HIGH_MS: u64 = 1_000;
++    // Portado de okayda157/Okayda: limites de VRAM ajustaveis para placas de 8 GB.
++    static THRESHOLDS: OnceLock<(u128, u128)> = OnceLock::new();
++    let (target_pct, evict_pct) = *THRESHOLDS.get_or_init(|| {
++        let parse = |key: &str| std::env::var(key).ok().and_then(|v| v.trim().parse::<u128>().ok());
++        let evict = parse("VICTORY_VRAM_EVICT_PERCENT").unwrap_or(85).clamp(70, 98);
++        let target = parse("VICTORY_VRAM_TARGET_PERCENT").unwrap_or(75).clamp(55, evict.saturating_sub(1));
++        (target, evict)
++    });
+     let Some([budget, used, ..]) = video_memory else {
+         return NORMAL_MS;
+     };
+@@ -209,13 +217,13 @@
+         return NORMAL_MS;
+     }
+     let used_pct = (u128::from(used) * 100) / u128::from(budget);
+-    if used_pct >= 85 {
++    if used_pct >= evict_pct {
+         HIGH_MS
+-    } else if used_pct >= 75 {
++    } else if used_pct >= target_pct {
+         MODERATE_MS
+     } else if !keep {
+         NORMAL_MS
+-    } else if used_pct >= 68 {
++    } else if used_pct >= target_pct.saturating_sub(7) {
+         LONG_MS
+     } else {
+         KEPT_MS
+@@ -9833,6 +9841,7 @@
+             let copy = self.new_list()?;
+             copy.close();
+             tracing::info!(width, height, format = format.0, "presenting to a window");
++            self.reserve_video_memory();
+             self.log_video_memory("right after the swap chain is made");
+             Ok(Presenter {
+                 swap_chain,
+@@ -9960,6 +9969,52 @@
+             [m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation]
+         };
+         Some([all(&own), all(&shared)])
++    }
++
++    /// Portado de okayda157/Okayda: reserva VRAM local via DXGI sem travar a
++    /// memoria compartilhada (`VICTORY_VRAM_RESERVE_MB`; 0 desliga).
++    pub(crate) fn reserve_video_memory(&self) {
++        let Some(adapter) = self.adapter.as_ref() else {
++            return;
++        };
++        let parse_mb = |key: &str| {
++            std::env::var(key)
++                .ok()
++                .and_then(|v| v.trim().parse::<u64>().ok())
++                .unwrap_or(0)
++        };
++        let ask_local_mb = parse_mb("VICTORY_VRAM_RESERVE_MB");
++        let ask_shared_mb = parse_mb("VICTORY_SHARED_RESERVE_MB");
++        if ask_local_mb == 0 && ask_shared_mb == 0 {
++            return;
++        }
++        let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
++        let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
++        // SAFETY: consultas DXGI de budget/reservacao num adapter valido.
++        let ok = unsafe {
++            adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own).is_ok()
++                && adapter
++                    .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
++                    .is_ok()
++        };
++        if !ok {
++            return;
++        }
++        // SAFETY: a reserva e limitada ao que o sistema diz estar disponivel.
++        unsafe {
++            if ask_local_mb > 0 {
++                let bytes = (ask_local_mb << 20).min(own.AvailableForReservation);
++                if bytes > 0 {
++                    let _ = adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, bytes);
++                }
++            }
++            if ask_shared_mb > 0 {
++                let bytes = (ask_shared_mb << 20).min(shared.AvailableForReservation);
++                if bytes > 0 {
++                    let _ = adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, bytes);
++                }
++            }
++        }
+     }
+ 
+     /// Logs [`Self::video_memory_groups`], with `when` it is said.
+--- a/crates/victory-gpu/src/pool.rs
++++ b/crates/victory-gpu/src/pool.rs
+@@ -69,8 +69,16 @@
+ }
+ 
+ fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
++    // Portado de okayda157/Okayda: quando soltar os spares do pool.
++    static KEEP_PCT: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
++    let keep_pct = *KEEP_PCT.get_or_init(|| {
++        std::env::var("VICTORY_POOL_KEEP_PERCENT")
++            .ok()
++            .and_then(|v| v.trim().parse::<u128>().ok())
++            .map_or(85, |p| p.clamp(50, 98))
++    });
+     match memory {
+-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
++        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * keep_pct => SPARE_KEPT,
+         _ => SPARE,
+     }
+ }
